@@ -1,0 +1,330 @@
+# ffi-rs 龙架构 (LoongArch64) 构建流水线
+#
+# 目标产物：ffi-rs.linux-loong64-gnu.node（glibc，Node process.arch === 'loong64'）
+# 仓库：https://github.com/zhangyuang/node-ffi-rs
+#
+# 上游缺陷（本流水线会自动补齐，长期建议向上游提 PR）：
+#   1. scripts/type.js 的 linux 分支只有 x64 / arm64 / arm / riscv64 / s390x，
+#      缺 loong64 → 运行时报 "Unsupported architecture on Linux: loong64"
+#   2. package.json 的 napi.triples.additional 缺 loongarch64-unknown-linux-gnu，
+#      optionalDependencies 缺 @yuuang/ffi-rs-linux-loong64-gnu
+#   3. npm/ 下缺 linux-loong64-gnu 子包模板
+#
+# 构建策略：
+#   - 用 deepin crimson loong64 镜像 + QEMU 做「原生」编译（不交叉编译）
+#     原因：libffi-sys 走 ./configure + make，native build 最稳；libffi 3.5.2 已含 loongarch64 端口
+#   - Rust 1.88.0（与上游 CI 一致，避免新版 rustc 编译老 napi 2.x 出问题），
+#     直接用官方 dist 的 loongarch64-unknown-linux-gnu 产物，失败再回退 rustup
+#   - 产物在真·loong64 Node 下跑冒烟测试（整数 / 浮点 / 字符串 ABI 全走 libffi 调用路径）
+
+name: ffi-rs-loong64
+
+on:
+  workflow_dispatch:
+    inputs:
+      node_version:
+        description: "Node.js loong64 版本（unofficial-builds）"
+        default: "v25.6.1"
+        required: false
+      rust_version:
+        description: "Rust 版本（需存在 loongarch64-unknown-linux-gnu dist）"
+        default: "1.88.0"
+        required: false
+      publish:
+        description: "构建成功后发布 @yuuang/ffi-rs-linux-loong64-gnu 到 npm"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+env:
+  APP_NAME: ffi-rs
+  NODE_VERSION: ${{ inputs.node_version || 'v25.6.1' }}
+  RUST_VERSION: ${{ inputs.rust_version || '1.88.0' }}
+  PLATFORM: linux-loong64-gnu
+  BASE_IMAGE: linuxdeepin/deepin:crimson-loong64-v1.6.0
+
+jobs:
+  build:
+    name: 编译 + 冒烟验证（loong64 / deepin crimson）
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+    - name: 检查代码
+      uses: actions/checkout@v4
+
+    - name: 缓存 cargo 依赖与 target
+      uses: actions/cache@v4
+      with:
+        path: |
+          .cargo/registry
+          .cargo/git
+          target
+        key: loong64-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          loong64-${{ env.RUST_VERSION }}-
+          loong64-
+
+    - name: 适配 loong64（加载分支 / napi triples / npm 子包）
+      run: |
+        node - <<'JS'
+        const fs = require('node:fs')
+        const path = require('node:path')
+
+        const PLATFORM = 'linux-loong64-gnu'
+        const TRIPLE = 'loongarch64-unknown-linux-gnu'
+        const SUB_PKG = '@yuuang/ffi-rs-' + PLATFORM
+
+        // 1) 加载器：scripts/type.js 增加 linux / loong64 分支（build.js 会把它拷成 index.js）
+        const loaderPath = 'scripts/type.js'
+        if (!fs.existsSync(loaderPath)) throw new Error('找不到 scripts/type.js，仓库结构已变化')
+        let loader = fs.readFileSync(loaderPath, 'utf8')
+        if (loader.includes("case 'loong64'")) {
+          console.log('[patch] scripts/type.js 已有 loong64 分支，跳过')
+        } else {
+          const block = [
+            "      case 'loong64':",
+            "        localFileExisted = existsSync(",
+            "          join(__dirname, 'ffi-rs.linux-loong64-gnu.node')",
+            "        )",
+            "        try {",
+            "          if (localFileExisted) {",
+            "            nativeBinding = require('./ffi-rs.linux-loong64-gnu.node')",
+            "          } else {",
+            "            nativeBinding = require('@yuuang/ffi-rs-linux-loong64-gnu')",
+            "          }",
+            "        } catch (e) {",
+            "          loadError = e",
+            "        }",
+            "        break",
+            "",
+          ].join('\n')
+          const anchor = "      case 's390x':"
+          if (!loader.includes(anchor)) throw new Error('未找到 s390x 分支锚点，scripts/type.js 结构已变化')
+          loader = loader.replace(anchor, () => block + anchor)
+          fs.writeFileSync(loaderPath, loader)
+          console.log('[patch] scripts/type.js 已注入 loong64 分支')
+        }
+
+        // 2) package.json：补 napi triples 与 optionalDependencies
+        const pkgPath = 'package.json'
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+        pkg.napi = pkg.napi || {}
+        pkg.napi.triples = pkg.napi.triples || {}
+        const additional = new Set(pkg.napi.triples.additional || [])
+        additional.add(TRIPLE)
+        pkg.napi.triples.additional = [...additional]
+        pkg.optionalDependencies = pkg.optionalDependencies || {}
+        pkg.optionalDependencies[SUB_PKG] = pkg.version
+        fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n')
+        console.log('[patch] package.json 已加入 ' + TRIPLE + ' / ' + SUB_PKG)
+
+        // 3) npm 平台子包模板（npm run publish:npm 按目录自动发布）
+        const subDir = path.join('npm', PLATFORM)
+        fs.mkdirSync(subDir, { recursive: true })
+        const subPkg = {
+          name: SUB_PKG,
+          version: pkg.version,
+          os: ['linux'],
+          cpu: ['loong64'],
+          main: 'ffi-rs.' + PLATFORM + '.node',
+          files: ['ffi-rs.' + PLATFORM + '.node'],
+          license: 'MIT',
+          engines: { node: '>= 12' },
+          libc: ['glibc'],
+        }
+        fs.writeFileSync(path.join(subDir, 'package.json'), JSON.stringify(subPkg, null, 2) + '\n')
+        console.log('[patch] npm/' + PLATFORM + '/package.json 已生成')
+        JS
+
+    - name: 设置 QEMU（loong64 模拟）
+      uses: docker/setup-qemu-action@v4
+      with:
+        platforms: loong64
+
+    - name: deepin crimson (loong64) 容器内编译并冒烟验证
+      run: |
+        SCRIPT=$(cat <<'EOS'
+        set -euxo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+
+        echo "===== [1/6] 系统依赖 ====="
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          build-essential ca-certificates curl git xz-utils file binutils
+
+        echo "===== [2/6] Node.js ${NODE_VERSION} (loong64) ====="
+        curl -fsSL -o /tmp/node.tar.xz \
+          "https://unofficial-builds.nodejs.org/download/release/${NODE_VERSION}/node-${NODE_VERSION}-linux-loong64.tar.xz"
+        mkdir -p /opt/node
+        tar -xJf /tmp/node.tar.xz -C /opt/node --strip-components=1
+        export PATH="/opt/node/bin:${PATH}"
+        node -v
+        node -p "'arch=' + process.arch + ' platform=' + process.platform + ' napi=' + process.versions.napi"
+
+        echo "===== [3/6] Rust ${RUST_VERSION} (loongarch64-unknown-linux-gnu) ====="
+        if curl -fsSL -o /tmp/rust.tar.xz \
+             "https://static.rust-lang.org/dist/rust-${RUST_VERSION}-loongarch64-unknown-linux-gnu.tar.xz"; then
+          mkdir -p /tmp/rust
+          tar -xJf /tmp/rust.tar.xz -C /tmp/rust --strip-components=1
+          /tmp/rust/install.sh --prefix=/usr/local --without=rust-docs --disable-ldconfig
+          export PATH="/usr/local/bin:${PATH}"
+        else
+          echo "官方 dist 无该版本龙架构产物，回退 rustup"
+          rm -f /tmp/rust.tar.xz
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
+          sh /tmp/rustup.sh -y --profile minimal --default-toolchain "${RUST_VERSION}" --no-modify-path
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
+        fi
+        rustc -V
+        cargo -V
+
+        echo "===== [4/6] 编译 napi 产物 ====="
+        cargo build --release
+        ls -lh target/release/libffi_rs.so
+        cp target/release/libffi_rs.so "ffi-rs.${PLATFORM}.node"
+        cp scripts/type.js index.js
+        cp scripts/types.d.ts index.d.ts
+        strip "ffi-rs.${PLATFORM}.node" || true
+        file "ffi-rs.${PLATFORM}.node"
+
+        echo "===== [5/6] 准备测试用动态库 ====="
+        g++ -std=c++11 -fPIC -shared -o libsum.so cpp/sum.cpp
+        file libsum.so
+
+        echo "===== [6/6] 冒烟测试（真 loong64 Node + libffi 调用链）====="
+        cat > /tmp/smoke.cjs <<'JS'
+        const assert = require('node:assert')
+
+        const ffi = require('/workspace/index.js')
+        const { load, open, close, define, DataType } = ffi
+
+        assert.strictEqual(process.arch, 'loong64', '必须运行在 loong64 Node 上，实际: ' + process.arch)
+        console.log('[smoke] node=%s arch=%s napi=%s', process.version, process.arch, process.versions.napi)
+
+        // 1) C 动态库：整数
+        open({ library: 'libsum', path: '/workspace/libsum.so' })
+        assert.strictEqual(
+          load({
+            library: 'libsum',
+            funcName: 'sum',
+            retType: DataType.I32,
+            paramsType: [DataType.I32, DataType.I32],
+            paramsValue: [1, 100],
+          }),
+          101,
+          'sum(1,100) 结果错误',
+        )
+        console.log('[smoke] sum(1,100) = 101  ✓')
+
+        // 2) 浮点（走 libffi 的 double class 传递）
+        const d = load({
+          library: 'libsum',
+          funcName: 'doubleSum',
+          retType: DataType.Double,
+          paramsType: [DataType.Double, DataType.Double],
+          paramsValue: [1.1, 2.2],
+        })
+        assert.ok(Math.abs(d - 3.3) < 1e-9, 'doubleSum 结果错误: ' + d)
+        console.log('[smoke] doubleSum(1.1,2.2) = %s  ✓', d)
+        close('libsum')
+
+        // 3) libc：字符串参数 ABI
+        open({ library: 'libnative', path: 'libc.so.6' })
+        assert.strictEqual(
+          load({
+            library: 'libnative',
+            funcName: 'atoi',
+            retType: DataType.I32,
+            paramsType: [DataType.String],
+            paramsValue: ['1000'],
+          }),
+          1000,
+          'atoi("1000") 结果错误',
+        )
+        console.log('[smoke] atoi("1000") = 1000  ✓')
+
+        // 4) define 批量签名
+        const lib = define({
+          atoi2: { library: 'libnative', retType: DataType.I32, paramsType: [DataType.String] },
+        })
+        assert.strictEqual(lib.atoi2(['2048']), 2048)
+        close('libnative')
+        console.log('[smoke] define().atoi2(["2048"]) = 2048  ✓')
+
+        console.log('[smoke] 全部通过')
+        JS
+        node /tmp/smoke.cjs
+        EOS
+        )
+
+        docker run --rm --platform linux/loong64 \
+          -v "$PWD:/workspace" \
+          -w /workspace \
+          -e NODE_VERSION="${{ env.NODE_VERSION }}" \
+          -e RUST_VERSION="${{ env.RUST_VERSION }}" \
+          -e PLATFORM="${{ env.PLATFORM }}" \
+          -e CARGO_HOME=/workspace/.cargo \
+          -e CARGO_TERM_COLOR=always \
+          -e CARGO_NET_RETRY=5 \
+          -e CARGO_HTTP_TIMEOUT=120 \
+          "${{ env.BASE_IMAGE }}" \
+          bash -c "$SCRIPT"
+
+    - name: 校验产物架构
+      run: |
+        set -e
+        ls -lh "ffi-rs.${{ env.PLATFORM }}.node" index.js index.d.ts libsum.so
+        file "ffi-rs.${{ env.PLATFORM }}.node"
+        file "ffi-rs.${{ env.PLATFORM }}.node" | grep -qi loongarch \
+          || { echo "::error::产物不是 LoongArch 架构"; exit 1; }
+        grep -q "case 'loong64'" index.js \
+          || { echo "::error::index.js 缺少 loong64 加载分支"; exit 1; }
+        sudo chown -R "$(id -u):$(id -g)" "ffi-rs.${{ env.PLATFORM }}.node" index.js index.d.ts libsum.so npm .cargo target || true
+
+    - name: 上传构建产物
+      uses: actions/upload-artifact@v4
+      with:
+        name: ffi-rs-loong64
+        path: |
+          ffi-rs.linux-loong64-gnu.node
+          index.js
+          index.d.ts
+          libsum.so
+          npm/linux-loong64-gnu/package.json
+        if-no-files-found: error
+        retention-days: 14
+
+  publish:
+    name: 发布 npm 子包（可选）
+    needs: build
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+    - name: 下载构建产物
+      uses: actions/download-artifact@v4
+      with:
+        name: ffi-rs-loong64
+        path: dist
+
+    - name: 组装并发布 @yuuang/ffi-rs-linux-loong64-gnu
+      env:
+        NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      run: |
+        set -e
+        if [ -z "${NODE_AUTH_TOKEN}" ]; then
+          echo "::warning::未配置 NPM_TOKEN，跳过发布"
+          exit 0
+        fi
+        mkdir -p npm/linux-loong64-gnu
+        cp dist/ffi-rs.linux-loong64-gnu.node npm/linux-loong64-gnu/
+        cp dist/npm/linux-loong64-gnu/package.json npm/linux-loong64-gnu/
+        cp dist/index.d.ts npm/linux-loong64-gnu/ 2>/dev/null || true
+        cd npm/linux-loong64-gnu
+        echo "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}" > ~/.npmrc
+        npm publish --access public
+        echo "已发布 $(node -p "require('./package.json').name + '@' + require('./package.json').version")"
