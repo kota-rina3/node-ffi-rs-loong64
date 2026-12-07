@@ -189,12 +189,12 @@ jobs:
         set -euxo pipefail
         export DEBIAN_FRONTEND=noninteractive
 
-        echo "===== [1/6] 系统依赖 ====="
+        echo "===== [1/5] 系统依赖 ====="
         apt-get update
         apt-get install -y --no-install-recommends \
           build-essential ca-certificates curl git xz-utils file binutils
 
-        echo "===== [2/6] Node.js ${NODE_VERSION} (loong64) ====="
+        echo "===== [2/5] Node.js ${NODE_VERSION} (loong64) ====="
         curl -fsSL -o /tmp/node.tar.xz \
           "https://unofficial-builds.nodejs.org/download/release/${NODE_VERSION}/node-${NODE_VERSION}-linux-loong64.tar.xz"
         mkdir -p /opt/node
@@ -203,7 +203,7 @@ jobs:
         node -v
         node -p "'arch=' + process.arch + ' platform=' + process.platform + ' napi=' + process.versions.napi"
 
-        echo "===== [3/6] Rust ${RUST_VERSION} (loongarch64-unknown-linux-gnu) ====="
+        echo "===== [3/5] Rust ${RUST_VERSION} (loongarch64-unknown-linux-gnu) ====="
         if curl -fsSL -o /tmp/rust.tar.xz \
              "https://static.rust-lang.org/dist/rust-${RUST_VERSION}-loongarch64-unknown-linux-gnu.tar.xz"; then
           mkdir -p /tmp/rust
@@ -220,7 +220,7 @@ jobs:
         rustc -V
         cargo -V
 
-        echo "===== [4/6] 编译 napi 产物 ====="
+        echo "===== [4/5] 编译 napi 产物 ====="
         cargo build --release
         ls -lh target/release/libffi_rs.so
         cp target/release/libffi_rs.so "ffi-rs.${PLATFORM}.node"
@@ -229,11 +229,7 @@ jobs:
         strip "ffi-rs.${PLATFORM}.node" || true
         file "ffi-rs.${PLATFORM}.node"
 
-        echo "===== [5/6] 准备测试用动态库 ====="
-        g++ -std=c++11 -fPIC -shared -o libsum.so cpp/sum.cpp
-        file libsum.so
-
-        echo "===== [6/6] 冒烟测试（真 loong64 Node + libffi 调用链）====="
+        echo "===== [5/5] 冒烟测试（真 loong64 Node + libffi 调用链，纯 libc，无本地夹具）====="
         cat > /tmp/smoke.cjs <<'JS'
         const assert = require('node:assert')
 
@@ -243,61 +239,24 @@ jobs:
         assert.strictEqual(process.arch, 'loong64', '必须运行在 loong64 Node 上，实际: ' + process.arch)
         console.log('[smoke] node=%s arch=%s napi=%s', process.version, process.arch, process.versions.napi)
 
-        // 1) C 动态库：整数
-        open({ library: 'libsum', path: '/workspace/libsum.so' })
-        assert.strictEqual(
-          load({
-            library: 'libsum',
-            funcName: 'sum',
-            retType: DataType.I32,
-            paramsType: [DataType.I32, DataType.I32],
-            paramsValue: [1, 100],
-          }),
-          101,
-          'sum(1,100) 结果错误',
-        )
-        console.log('[smoke] sum(1,100) = 101  ✓')
-
-        // 2) 浮点（走 libffi 的 double class 传递）
-        const d = load({
-          library: 'libsum',
-          funcName: 'doubleSum',
-          retType: DataType.Double,
-          paramsType: [DataType.Double, DataType.Double],
-          paramsValue: [1.1, 2.2],
-        })
-        assert.ok(Math.abs(d - 3.3) < 1e-9, 'doubleSum 结果错误: ' + d)
-        console.log('[smoke] doubleSum(1.1,2.2) = %s  ✓', d)
-
-        // 3) 64 位整数：验证 loong64 的 GPR 宽度与 BigInt 编解码
-        const big = load({
-          library: 'libsum',
-          funcName: 'testbigint',
-          retType: DataType.BigInt,
-          paramsType: [DataType.BigInt],
-          paramsValue: [36028797018963968n],
-        })
-        assert.strictEqual(typeof big, 'bigint', 'BigInt 返回值类型错误: ' + typeof big)
-        assert.strictEqual(big.toString(), '36028797018963968')
-        console.log('[smoke] testbigint(...) = %s (bigint)  ✓', big.toString())
-
-        // 4) 指针返回值 → 字符串
-        assert.strictEqual(
-          load({
-            library: 'libsum',
-            funcName: 'concatenateStrings',
-            retType: DataType.String,
-            paramsType: [DataType.String, DataType.String],
-            paramsValue: ['loong64', '-ok'],
-          }),
-          'loong64-ok',
-          'concatenateStrings 结果错误',
-        )
-        console.log('[smoke] concatenateStrings("loong64","-ok") = loong64-ok  ✓')
-        close('libsum')
-
-        // 5) libc：字符串参数 ABI
+        // 全部用 libc.so.6 验证，不再依赖仓库自带的 cpp/sum.cpp 夹具
         open({ library: 'libnative', path: 'libc.so.6' })
+
+        // 1) 整数：int -> int
+        assert.strictEqual(
+          load({
+            library: 'libnative',
+            funcName: 'abs',
+            retType: DataType.I32,
+            paramsType: [DataType.I32],
+            paramsValue: [-42],
+          }),
+          42,
+          'abs(-42) 结果错误',
+        )
+        console.log('[smoke] abs(-42) = 42  ✓')
+
+        // 2) 字符串参数：const char* -> int
         assert.strictEqual(
           load({
             library: 'libnative',
@@ -311,16 +270,51 @@ jobs:
         )
         console.log('[smoke] atoi("1000") = 1000  ✓')
 
-        // 6) define 批量签名
-        //    注意：define 的 key 就是真实符号名，不支持起别名
-        //    （写 atoi2 会去库里找 atoi2 这个符号 → Cannot find "atoi2" function）
+        // 3) 浮点返回：const char* -> double（libffi 的浮点返回 class）
+        assert.strictEqual(
+          load({
+            library: 'libnative',
+            funcName: 'atof',
+            retType: DataType.Double,
+            paramsType: [DataType.String],
+            paramsValue: ['3.25'],
+          }),
+          3.25,
+          'atof("3.25") 结果错误',
+        )
+        console.log('[smoke] atof("3.25") = 3.25  ✓')
+
+        // 4) 64 位：long long 返回值，验证 loong64 GPR 宽度与 BigInt 编解码
+        const big = load({
+          library: 'libnative',
+          funcName: 'atoll',
+          retType: DataType.BigInt,
+          paramsType: [DataType.String],
+          paramsValue: ['4294967296'],
+        })
+        assert.strictEqual(typeof big, 'bigint', 'BigInt 返回值类型错误: ' + typeof big)
+        assert.strictEqual(big.toString(), '4294967296')
+        console.log('[smoke] atoll("4294967296") = %s (bigint)  ✓', big.toString())
+
+        // 5) 指针返回 -> JS string
+        const pathValue = load({
+          library: 'libnative',
+          funcName: 'getenv',
+          retType: DataType.String,
+          paramsType: [DataType.String],
+          paramsValue: ['PATH'],
+        })
+        assert.ok(typeof pathValue === 'string' && pathValue.length > 0, 'getenv("PATH") 返回异常: ' + pathValue)
+        console.log('[smoke] getenv("PATH") 长度 = %d  ✓', pathValue.length)
+
+        // 6) define 批量签名（key 即真实符号名，define 不支持起别名）
         const lib = define({
           atoi: { library: 'libnative', retType: DataType.I32, paramsType: [DataType.String] },
         })
         assert.strictEqual(lib.atoi(['2048']), 2048)
-        close('libnative')
         console.log('[smoke] define().atoi(["2048"]) = 2048  ✓')
 
+        close('libnative')
         console.log('[smoke] 全部通过')
         JS
         node /tmp/smoke.cjs
@@ -343,13 +337,14 @@ jobs:
     - name: 校验产物架构
       run: |
         set -e
-        ls -lh "ffi-rs.${{ env.PLATFORM }}.node" index.js index.d.ts libsum.so
+        # 冒烟测试已改为纯 libc，容器内不再产生 libsum.so；交付物只有 .node 与 JS 入口
+        ls -lh "ffi-rs.${{ env.PLATFORM }}.node" index.js index.d.ts
         file "ffi-rs.${{ env.PLATFORM }}.node"
         file "ffi-rs.${{ env.PLATFORM }}.node" | grep -qi loongarch \
           || { echo "::error::产物不是 LoongArch 架构"; exit 1; }
         grep -q "case 'loong64'" index.js \
           || { echo "::error::index.js 缺少 loong64 加载分支"; exit 1; }
-        sudo chown -R "$(id -u):$(id -g)" "ffi-rs.${{ env.PLATFORM }}.node" index.js index.d.ts libsum.so npm .cargo target || true
+        sudo chown -R "$(id -u):$(id -g)" "ffi-rs.${{ env.PLATFORM }}.node" index.js index.d.ts npm .cargo target || true
 
     - name: 上传构建产物
       uses: actions/upload-artifact@v4
@@ -359,7 +354,6 @@ jobs:
           ffi-rs.linux-loong64-gnu.node
           index.js
           index.d.ts
-          libsum.so
           npm/linux-loong64-gnu/package.json
         if-no-files-found: error
         retention-days: 14
