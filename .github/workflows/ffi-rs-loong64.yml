@@ -9,6 +9,9 @@
 #   2. package.json 的 napi.triples.additional 缺 loongarch64-unknown-linux-gnu，
 #      optionalDependencies 缺 @yuuang/ffi-rs-linux-loong64-gnu
 #   3. npm/ 下缺 linux-loong64-gnu 子包模板
+#   4. src/lib.rs 用结构体字面量构造 ffi_cif，libffi 在 loongarch64 上多出
+#      loongarch_nfixedargs / loongarch_unused 两个私有字段 → error[E0063]
+#      （这些字段由 ffi_prep_cif 计算覆盖，零初始化即可，与架构无关）
 #
 # 构建策略：
 #   - 用 deepin crimson loong64 镜像 + QEMU 做「原生」编译（不交叉编译）
@@ -137,6 +140,42 @@ jobs:
         }
         fs.writeFileSync(path.join(subDir, 'package.json'), JSON.stringify(subPkg, null, 2) + '\n')
         console.log('[patch] npm/' + PLATFORM + '/package.json 已生成')
+
+        // 4) src/lib.rs：ffi_cif 不能再用结构体字面量
+        //    libffi 会按架构往 ffi_cif 里注入 FFI_EXTRA_CIF_FIELDS
+        //    （arm: vfp_*、aarch64-apple: aarch64_nfixedargs、loongarch64: loongarch_nfixedargs/loongarch_unused），
+        //    字面量写死字段清单在 loong64 上直接 E0063: missing fields。
+        //    这些字段全部由随后的 ffi_prep_cif / ffi_prep_cif_machdep 计算覆盖
+        //    （loongarch64: cif->loongarch_nfixedargs = cif->nargs），
+        //    因此改成零初始化 + 只赋必要字段，语义与原来等价且与架构无关。
+        const libPath = 'src/lib.rs'
+        let lib = fs.readFileSync(libPath, 'utf8')
+        if (lib.includes('let mut cif: ffi_cif = unsafe { std::mem::zeroed() };')) {
+          console.log('[patch] src/lib.rs 已是零初始化写法，跳过')
+        } else {
+          const start = lib.indexOf('let mut cif = ffi_cif {')
+          if (start === -1) throw new Error('找不到 `let mut cif = ffi_cif {`，src/lib.rs 结构已变化')
+          const tail = '\n  };'
+          const end = lib.indexOf(tail, start)
+          if (end === -1) throw new Error('找不到 ffi_cif 字面量结尾 `};`，src/lib.rs 结构已变化')
+          const oldBlock = lib.slice(start, end + tail.length)
+          if (!oldBlock.includes('nargs:')) throw new Error('ffi_cif 字面量结构异常，拒绝自动替换')
+          const newBlock = [
+            '// libffi 的三方绑定会按目标架构往 ffi_cif 追加私有字段',
+            '  // （arm: vfp_*、aarch64-apple: aarch64_nfixedargs、loongarch64: loongarch_nfixedargs 等），',
+            '  // 用结构体字面量写死字段清单，每换一个架构就可能 E0063。',
+            '  // 零初始化后只赋必要字段：其余字段（含架构私有字段、bytes、flags）',
+            '  // 都由随后的 ffi_prep_cif 计算覆盖，语义与原先一致。',
+            '  let mut cif: ffi_cif = unsafe { std::mem::zeroed() };',
+            '  cif.abi = ffi_abi_FFI_DEFAULT_ABI;',
+            '  cif.nargs = params_type_len as u32;',
+            '  cif.arg_types = arg_types.as_mut_ptr();',
+            '  cif.rtype = &mut *r_type;',
+          ].join('\n')
+          lib = lib.slice(0, start) + newBlock + lib.slice(end + tail.length)
+          fs.writeFileSync(libPath, lib)
+          console.log('[patch] src/lib.rs 已改为零初始化 + 逐字段赋值')
+        }
         JS
 
     - name: 设置 QEMU（loong64 模拟）
